@@ -318,6 +318,15 @@ func (c *Conn) Authenticate(username, password string) error {
 // response line must match it. 1 digit expectCodes only check the first
 // digit of the status code, etc.
 func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code uint, line string, err error) {
+	return c.cmdLine(expectCode, fmt.Sprintf(format, args...))
+}
+
+// cmdLine is cmd for an ALREADY-COMPOSED command line — the callers that build
+// "STAT <msgid>" with maybeId, where the id is arbitrary poster-chosen bytes.
+// Those lines used to go through cmd and be treated as the printf FORMAT: a
+// legal '%' in a message-id became "%!o(MISSING)" on the wire, every STAT of
+// that article 430'd, and the health sweep condemned a live release.
+func (c *Conn) cmdLine(expectCode uint, cmd string) (code uint, line string, err error) {
 	if c.close {
 		return 0, "", ProtocolError("connection closed")
 	}
@@ -327,7 +336,14 @@ func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code ui
 		}
 		c.br = nil
 	}
-	if _, err := fmt.Fprintf(c.conn, format+"\r\n", args...); err != nil {
+	// CR/LF in an id is command injection into the pooled connection:
+	// replies shift one command behind for the connection's remaining life,
+	// misattributing present/missing across every later article. Refuse it
+	// before any byte goes out, so the connection stays usable.
+	if strings.ContainsAny(cmd, "\r\n") {
+		return 0, "", ProtocolError("command contains CR/LF")
+	}
+	if _, err := fmt.Fprintf(c.conn, "%s\r\n", cmd); err != nil {
 		return 0, "", err
 	}
 	line, err = c.r.ReadString('\n')
@@ -651,7 +667,7 @@ func (c *Conn) List(a ...string) ([]string, error) {
 			cmd += " " + a[1]
 		}
 	}
-	if _, _, err := c.cmd(215, cmd); err != nil {
+	if _, _, err := c.cmdLine(215, cmd); err != nil {
 		return nil, err
 	}
 	return c.readStrings()
@@ -693,7 +709,7 @@ func (c *Conn) Help() (io.Reader, error) {
 
 // nextLastStat performs the work for NEXT, LAST, and STAT.
 func (c *Conn) nextLastStat(cmd, id string) (string, string, error) {
-	_, line, err := c.cmd(223, maybeId(cmd, id))
+	_, line, err := c.cmdLine(223, maybeId(cmd, id))
 	if err != nil {
 		return "", "", err
 	}
@@ -725,7 +741,7 @@ func (c *Conn) Next() (number, msgid string, err error) {
 // ArticleText returns the article named by id as an io.Reader.
 // The article is in plain text format, not NNTP wire format.
 func (c *Conn) ArticleText(id string) (io.Reader, error) {
-	if _, _, err := c.cmd(220, maybeId("ARTICLE", id)); err != nil {
+	if _, _, err := c.cmdLine(220, maybeId("ARTICLE", id)); err != nil {
 		return nil, err
 	}
 	return c.body(), nil
@@ -733,7 +749,7 @@ func (c *Conn) ArticleText(id string) (io.Reader, error) {
 
 // Article returns the article named by id as an *Article.
 func (c *Conn) Article(id string) (*Article, error) {
-	if _, _, err := c.cmd(220, maybeId("ARTICLE", id)); err != nil {
+	if _, _, err := c.cmdLine(220, maybeId("ARTICLE", id)); err != nil {
 		return nil, err
 	}
 	r := bufio.NewReader(c.body())
@@ -748,7 +764,7 @@ func (c *Conn) Article(id string) (*Article, error) {
 // HeadText returns the header for the article named by id as an io.Reader.
 // The article is in plain text format, not NNTP wire format.
 func (c *Conn) HeadText(id string) (io.Reader, error) {
-	if _, _, err := c.cmd(221, maybeId("HEAD", id)); err != nil {
+	if _, _, err := c.cmdLine(221, maybeId("HEAD", id)); err != nil {
 		return nil, err
 	}
 	return c.body(), nil
@@ -757,7 +773,7 @@ func (c *Conn) HeadText(id string) (io.Reader, error) {
 // Head returns the header for the article named by id as an *Article.
 // The Body field in the Article is nil.
 func (c *Conn) Head(id string) (*Article, error) {
-	if _, _, err := c.cmd(221, maybeId("HEAD", id)); err != nil {
+	if _, _, err := c.cmdLine(221, maybeId("HEAD", id)); err != nil {
 		return nil, err
 	}
 	return c.readHeader(bufio.NewReader(c.body()))
@@ -765,7 +781,7 @@ func (c *Conn) Head(id string) (*Article, error) {
 
 // Body returns the body for the article named by id as an io.Reader.
 func (c *Conn) Body(id string) (io.Reader, error) {
-	if _, _, err := c.cmd(222, maybeId("BODY", id)); err != nil {
+	if _, _, err := c.cmdLine(222, maybeId("BODY", id)); err != nil {
 		return nil, err
 	}
 	return c.body(), nil

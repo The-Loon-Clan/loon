@@ -21,6 +21,20 @@ type fakeNNTP struct {
 
 	mu     sync.Mutex
 	counts map[string]int
+	lines  []string
+}
+
+// lastLine returns the most recent full command line the server read whose
+// verb matches, for tests about what BYTES went on the wire.
+func (s *fakeNNTP) lastLine(verb string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.lines) - 1; i >= 0; i-- {
+		if strings.HasPrefix(strings.ToUpper(s.lines[i]), verb) {
+			return s.lines[i]
+		}
+	}
+	return ""
 }
 
 func newFakeNNTP(t *testing.T, replies map[string]string) *fakeNNTP {
@@ -81,6 +95,7 @@ func (s *fakeNNTP) handle(conn net.Conn) {
 
 		s.mu.Lock()
 		s.counts[verb]++
+		s.lines = append(s.lines, strings.TrimSpace(line))
 		s.mu.Unlock()
 
 		switch verb {
