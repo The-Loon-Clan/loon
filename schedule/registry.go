@@ -798,3 +798,35 @@ func (r *Registry) GetAllSnapshots() []JobSnapshot {
 }
 
 func GetAllSnapshots() []JobSnapshot { return Default.GetAllSnapshots() }
+
+// SetTriggerAsync registers work that a manual trigger runs in its own
+// goroutine, protected exactly as a scheduled tick is.
+//
+// WHY IT EXISTS. Every trigger in this codebase is written
+// `job.SetTrigger(func() { go run(ctx) })` — spawning, because "Run now" on
+// /admin/jobs must not block the HTTP request. That inner goroutine is
+// outside runTickProtected, and an unrecovered panic in ANY goroutine ends
+// the process. So one job had two run paths with two different outcomes: on
+// its timer a panic was recovered, recorded against the job and the loop
+// carried on; pressed by an operator the same panic killed the worker. The
+// fatal path was the one an operator takes deliberately, while watching.
+//
+// Measured when this was written: 39 of 39 service files on the ameNZB host
+// and 20 plugin packages registered a trigger with no recover anywhere in
+// them. The ones that were safe were safe by remembering — releasegroups'
+// scraper defers its own recover, which is why its 78 recorded panics are
+// rows in error_logs rather than an outage.
+//
+// It delegates to runTickProtected rather than re-implementing the recover,
+// so a triggered failure records the panic on the job, reaches the host's
+// PanicSink and clears the Running pill identically to a scheduled one —
+// nobody reading /admin/jobs should be able to tell which path a failure
+// arrived by.
+//
+// Prefer this to SetTrigger for anything that does work. SetTrigger remains
+// for callbacks that only enqueue or flip a flag and return.
+func (j *JobInfo) SetTriggerAsync(work func()) {
+	j.SetTrigger(func() {
+		go runTickProtected(context.Background(), j, func(context.Context) { work() }, nil)
+	})
+}
