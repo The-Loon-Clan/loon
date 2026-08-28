@@ -61,7 +61,29 @@ type Job interface {
 	// SetTrigger installs the manual-run callback the admin
 	// /admin/jobs "run now" button fires. Manual triggers bypass
 	// the off-peak gate.
+	//
+	// The callback runs SYNCHRONOUSLY, on the goroutine that pressed
+	// the button. Use it only for work that enqueues and returns;
+	// anything that actually runs wants SetTriggerAsync below.
 	SetTrigger(fn func())
+
+	// SetTriggerAsync installs manual-run WORK, spawned and panic-
+	// protected by the scheduler instead of by the caller.
+	//
+	// It exists because every trigger in this ecosystem was written
+	// SetTrigger(func() { go run(ctx) }) — spawning by hand, because
+	// "run now" must not block the request — and that hand-rolled
+	// goroutine sits outside the loop's recover. An unrecovered panic
+	// in ANY goroutine ends the process, so one job had two run paths
+	// with two outcomes: recovered and recorded on its timer, fatal
+	// when an operator pressed the button. The fatal one is the path
+	// somebody takes deliberately, while watching.
+	//
+	// Pass the work itself, with no `go`. A failure then records on
+	// the job and reaches the host's panic sink exactly as a scheduled
+	// tick's would — nobody reading /admin/jobs should be able to tell
+	// which path a failure arrived by.
+	SetTriggerAsync(work func())
 
 	// IsPaused reports whether an admin has paused this job.
 	//
@@ -105,11 +127,12 @@ func (s *schedulerAdapter) RunLoop(ctx context.Context, job Job, bootDelay, defa
 // noopJob is the inert Job the nil-adapter scheduler hands out.
 type noopJob struct{}
 
-func (noopJob) SetRunning()        {}
-func (noopJob) SetIdle(time.Time)  {}
-func (noopJob) SetError(string)    {}
-func (noopJob) Log(string, ...any) {}
-func (noopJob) MarkOffPeak() Job   { return noopJob{} }
-func (noopJob) MarkWrites() Job    { return noopJob{} }
-func (noopJob) SetTrigger(func())  {}
-func (noopJob) IsPaused() bool     { return false }
+func (noopJob) SetRunning()            {}
+func (noopJob) SetIdle(time.Time)      {}
+func (noopJob) SetError(string)        {}
+func (noopJob) Log(string, ...any)     {}
+func (noopJob) MarkOffPeak() Job       { return noopJob{} }
+func (noopJob) MarkWrites() Job        { return noopJob{} }
+func (noopJob) SetTrigger(func())      {}
+func (noopJob) SetTriggerAsync(func()) {}
+func (noopJob) IsPaused() bool         { return false }

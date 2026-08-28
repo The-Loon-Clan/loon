@@ -267,6 +267,18 @@ func (j *JobInfo) SetRunning() {
 	}
 }
 
+// NextRunAt reads the advertised next-run time under the registry lock.
+//
+// A reader, because NextRun is a plain field guarded by that lock and the
+// panic path in runTickProtected has to preserve it without racing a
+// concurrent SetIdle.
+func (j *JobInfo) NextRunAt() time.Time {
+	r := j.registry()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return j.NextRun
+}
+
 // AnnounceNextRun publishes when this job is next due, without ending a run.
 //
 // SetIdle is the wrong tool for this and cannot be reused: it also CLOSES OUT
@@ -802,11 +814,11 @@ func GetAllSnapshots() []JobSnapshot { return Default.GetAllSnapshots() }
 // SetTriggerAsync registers work that a manual trigger runs in its own
 // goroutine, protected exactly as a scheduled tick is.
 //
-// WHY IT EXISTS. Every trigger in this codebase is written
-// `job.SetTrigger(func() { go run(ctx) })` — spawning, because "Run now" on
-// /admin/jobs must not block the HTTP request. That inner goroutine is
-// outside runTickProtected, and an unrecovered panic in ANY goroutine ends
-// the process. So one job had two run paths with two different outcomes: on
+// WHY IT EXISTS. Every trigger in this codebase USED TO BE written
+// `job.SetTrigger(func() { go run(ctx) })` — spawning by hand, because
+// "Run now" on /admin/jobs must not block the HTTP request. That inner
+// goroutine is outside runTickProtected, and an unrecovered panic in ANY
+// goroutine ends the process. So one job had two run paths with two different outcomes: on
 // its timer a panic was recovered, recorded against the job and the loop
 // carried on; pressed by an operator the same panic killed the worker. The
 // fatal path was the one an operator takes deliberately, while watching.

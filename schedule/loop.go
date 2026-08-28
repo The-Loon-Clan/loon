@@ -138,8 +138,18 @@ func runTickProtected(ctx context.Context, job *JobInfo, tickFn func(context.Con
 				log.Printf("service-loop/%s: %v", job.Name, err)
 			}
 			// SetIdle so the status pill doesn't get stuck on Running
-			// after a panic. Next-run scheduling stays with the loop.
-			job.SetIdle(time.Now())
+			// after a panic. Next-run scheduling stays with the loop —
+			// so PRESERVE whatever was advertised rather than stamping
+			// now(), which is not a next run, it is the instant of the
+			// failure.
+			//
+			// It made no difference while this ran only under the loop,
+			// which re-announces the real next run the moment this
+			// returns. SetTriggerAsync now routes MANUAL runs through
+			// here too, and there is no loop behind those: a trigger-only
+			// job that panicked was left advertising the panic instant as
+			// its next run, permanently.
+			job.SetIdle(job.NextRunAt())
 		}
 	}()
 	tickFn(ctx)
