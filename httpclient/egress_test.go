@@ -44,6 +44,19 @@ func TestEgressStatusHealthy(t *testing.T) {
 			st:   EgressStatus{Configured: true, Reachable: true, VPNAttested: false},
 			want: false,
 		},
+		{
+			// An egress box of our own: no provider attests it, but the probe
+			// came out of exactly the address the operator declared.
+			name: "own proxy, exit is the declared address",
+			st:   EgressStatus{Configured: true, Reachable: true, ExpectedExit: "176.97.114.243", ExitIP: "176.97.114.243", ExitMatches: true},
+			want: true,
+		},
+		{
+			// Declared, but the traffic left somewhere else — still the leak.
+			name: "own proxy, exit is NOT the declared address",
+			st:   EgressStatus{Configured: true, Reachable: true, ExpectedExit: "176.97.114.243", ExitIP: "95.211.164.12"},
+			want: false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.st.Healthy(); got != tc.want {
@@ -64,6 +77,10 @@ func TestEgressStatusSummaryNamesTheState(t *testing.T) {
 		{EgressStatus{}, "no egress proxy"},
 		{EgressStatus{Configured: true, Proxy: "http://egress-vpn:8888", Err: "timeout"}, "UNHEALTHY"},
 		{EgressStatus{Configured: true, Proxy: "http://egress-vpn:8888", Reachable: true}, "does not recognise"},
+		{EgressStatus{Configured: true, Proxy: "http://100.125.86.80:8888", Reachable: true,
+			ExitIP: "176.97.114.243", ExpectedExit: "176.97.114.243", ExitMatches: true}, "declared egress address"},
+		{EgressStatus{Configured: true, Proxy: "http://100.125.86.80:8888", Reachable: true,
+			ExitIP: "95.211.164.12", ExpectedExit: "176.97.114.243"}, "not the declared egress address 176.97.114.243"},
 		{EgressStatus{
 			Configured: true, Proxy: "http://egress-vpn:8888", Reachable: true, VPNAttested: true,
 			ExitIP: "193.32.127.1", Server: "nl-ams-wg-101", Country: "Netherlands", City: "Amsterdam",

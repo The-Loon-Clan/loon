@@ -38,6 +38,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -85,6 +87,14 @@ type EgressStatus struct {
 	Server       string
 	Organization string
 
+	// ExpectedExit is the operator-declared exit address (SetEgressExpectedExit),
+	// for a proxy that is not a Mullvad exit — an egress box of our own, whose
+	// address no third party can attest. ExitMatches reports that the probe
+	// came out of exactly that address: the same "it left through the proxy,
+	// not the origin" proof the attestation gives, by a different witness.
+	ExpectedExit string
+	ExitMatches  bool
+
 	// Err is why the probe failed, empty on success. Carried rather than
 	// logged-and-dropped because the whole point is for an operator to read it
 	// somewhere other than a log they were not watching.
@@ -96,14 +106,16 @@ type EgressStatus struct {
 //
 // A host with no proxy configured is healthy: it never claimed to be hiding
 // anything, and reporting it as broken would train an operator to ignore this.
-// A host WITH a proxy is healthy only when the provider attests the exit —
-// "reachable but not attested" is the shape of a proxy that forwarded straight
-// out of the origin, which is the leak.
+// A host WITH a proxy is healthy only when the exit is proven to be the
+// proxy's: the provider attests it (a Mullvad gateway), or it is exactly the
+// operator-declared ExpectedExit (an egress box of our own). "Reachable but
+// neither" is the shape of a proxy that forwarded straight out of the origin,
+// which is the leak.
 func (s EgressStatus) Healthy() bool {
 	if !s.Configured {
 		return true
 	}
-	return s.Reachable && s.VPNAttested
+	return s.Reachable && (s.VPNAttested || s.ExitMatches)
 }
 
 // Summary is a one-line human description for a log line or a status card.
@@ -113,6 +125,11 @@ func (s EgressStatus) Summary() string {
 		return "direct — no egress proxy configured"
 	case s.Err != "":
 		return "UNHEALTHY via " + s.Proxy + " — " + s.Err
+	case !s.VPNAttested && s.ExitMatches:
+		return "OK via " + s.Proxy + " — exit " + s.ExitIP + ", the declared egress address"
+	case !s.VPNAttested && s.ExpectedExit != "":
+		return "UNHEALTHY via " + s.Proxy + " — reached the internet as " + s.ExitIP +
+			", not the declared egress address " + s.ExpectedExit
 	case !s.VPNAttested:
 		return "UNHEALTHY via " + s.Proxy + " — reached the internet as " + s.ExitIP +
 			", which the VPN does not recognise as one of its exits"
@@ -141,7 +158,7 @@ type mullvadProbe struct {
 // probe is the leak this feature exists to prevent, and running one to prove
 // we are not leaking would be its own bug.
 func VerifyEgress(ctx context.Context) EgressStatus {
-	st := EgressStatus{Proxy: EgressProxy(), CheckedAt: time.Now()}
+	st := EgressStatus{Proxy: EgressProxy(), ExpectedExit: EgressExpectedExit(), CheckedAt: time.Now()}
 	st.Configured = st.Proxy != ""
 	if !st.Configured {
 		return st
@@ -185,5 +202,28 @@ func VerifyEgress(ctx context.Context) EgressStatus {
 	st.ExitIP, st.Country, st.City = p.IP, p.Country, p.City
 	st.Server, st.Organization = p.ExitHostname, p.Organization
 	st.VPNAttested = p.MullvadExit
+	st.ExitMatches = st.ExpectedExit != "" && st.ExitIP == st.ExpectedExit
 	return st
+}
+
+var (
+	egressExpectedMu   sync.RWMutex
+	egressExpectedExit string
+)
+
+// SetEgressExpectedExit declares the public address the egress proxy's traffic
+// should leave from, for a proxy no provider attests (see
+// EgressStatus.ExpectedExit). Empty clears it, and then only a Mullvad exit
+// passes. Called once from the host's composition root, beside SetEgressProxy.
+func SetEgressExpectedExit(ip string) {
+	egressExpectedMu.Lock()
+	defer egressExpectedMu.Unlock()
+	egressExpectedExit = strings.TrimSpace(ip)
+}
+
+// EgressExpectedExit returns the declared exit address, "" when none.
+func EgressExpectedExit() string {
+	egressExpectedMu.RLock()
+	defer egressExpectedMu.RUnlock()
+	return egressExpectedExit
 }
