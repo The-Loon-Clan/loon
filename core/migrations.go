@@ -4,11 +4,74 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 )
+
+// pluginMigrationLockID namespaces the advisory lock that serializes plugin
+// migrators. Distinct from any lock the host takes for its own migrations: the
+// two run back-to-back at boot and must not be able to wait on each other.
+const pluginMigrationLockID = 6274_0716
+
+// How a process waiting for the migration lock paces itself. The first retry
+// comes quickly, because the usual holder is a process finding nothing to
+// apply; later ones back off to once a second. A long wait is logged
+// periodically, so a boot held up behind a slow migration does not look hung.
+const (
+	migrationLockPollMin  = 50 * time.Millisecond
+	migrationLockPollMax  = time.Second
+	migrationLockLogEvery = 30 * time.Second
+)
+
+// waitForAdvisoryLock takes a session advisory lock on conn, retrying
+// pg_try_advisory_lock until it succeeds or ctx ends.
+//
+// It must not block in pg_advisory_lock. A session blocked there is in the
+// middle of a statement, so it holds a snapshot, and CREATE INDEX CONCURRENTLY
+// and REINDEX ... CONCURRENTLY wait for every older snapshot to finish. Plugin
+// migrations run in a transaction, so none of them can be such a build. But
+// one can start outside this runner (an operator's index build, a maintenance
+// job's REINDEX) while processes wait here at boot. The build then waits on
+// the waiters. If the lock holder's pending migration needs a lock on the same
+// table, that migration waits on the build, the waiters wait on the holder,
+// and because the cycle runs through Go, Postgres never reports it as a
+// deadlock. Between tries a waiter is idle and holds no snapshot. A host's own
+// migration runner, which waits for its lock just before this one, needs the
+// same treatment for the same reason.
+func waitForAdvisoryLock(ctx context.Context, conn *sqlx.Conn, id int64) error {
+	start := time.Now()
+	lastLog := start
+	wait := migrationLockPollMin
+	for {
+		var got bool
+		if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, id).Scan(&got); err != nil {
+			return err
+		}
+		if got {
+			if waited := time.Since(start); waited >= migrationLockLogEvery {
+				log.Printf("core: took the plugin migration lock after waiting %s", waited.Round(time.Second))
+			}
+			return nil
+		}
+		if time.Since(lastLog) >= migrationLockLogEvery {
+			log.Printf("core: waiting for another process's plugin migrations to finish (%s so far)",
+				time.Since(start).Round(time.Second))
+			lastLog = time.Now()
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		wait = min(wait*2, migrationLockPollMax)
+	}
+}
 
 // RunPluginMigrations applies every registered plugin's
 // migrations in topo order, after the core (legacy) migrations
@@ -30,11 +93,6 @@ import (
 // Returning an error aborts boot — half-applied plugin
 // migrations would leave the schema in a wedged state that's
 // hard to recover from.
-// pluginMigrationLockID namespaces the advisory lock that serializes plugin
-// migrators. Distinct from any lock the host takes for its own migrations: the
-// two run back-to-back at boot and must not be able to wait on each other.
-const pluginMigrationLockID = 6274_0716
-
 func RunPluginMigrations(ctx context.Context, db *sqlx.DB) error {
 	if db == nil {
 		return fmt.Errorf("core: RunPluginMigrations called with nil db")
@@ -58,7 +116,7 @@ func RunPluginMigrations(ctx context.Context, db *sqlx.DB) error {
 		return fmt.Errorf("core: acquire migration lock connection: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, pluginMigrationLockID); err != nil {
+	if err := waitForAdvisoryLock(ctx, conn, pluginMigrationLockID); err != nil {
 		return fmt.Errorf("core: take plugin migration lock: %w", err)
 	}
 	defer func() {
